@@ -221,6 +221,21 @@ and name the single thing that would settle it.`;
 // several sources and the page itself, not a snippet (November 2026, after
 // a flight-status question went far worse here than elsewhere).
 const WEB_SEARCH_MAX_USES = 5;
+
+// Time, not only rounds. A comparison of three hotels could search, read
+// pages and look places up until the platform killed the function at
+// maxDuration (300s): the traveler watched "Thinking..." for five minutes
+// and then read Safari's "Load failed". Research now gets RESEARCH_BUDGET_MS;
+// if no words have come by then it stops, and the model answers at once,
+// without tools, from what it knows, saying what it could not check. An
+// answer that has started gets until ANSWER_DEADLINE_MS to finish, which
+// leaves the stream time to close cleanly before the platform's limit.
+const RESEARCH_BUDGET_MS = 150_000;
+const ANSWER_DEADLINE_MS = 280_000;
+
+const TIME_UP_NOTE = `\n\nTIME: the live research for this question took too long and was stopped. \
+Answer now from what you know, in the same style. Be clear about anything you could not check just \
+now (prices, availability, recent reviews) and say what to look at to confirm it.`;
 const WEB_FETCH_MAX_USES = 3;
 const WEB_SEARCH_ADDENDUM = `\n\nYou also have a web_search tool. Use it whenever the answer depends on \
 something that can change or that you should confirm: a specific restaurant, bar, shop or sight you are about \
@@ -690,6 +705,37 @@ export async function POST(request: NextRequest) {
     async start(controller) {
       let sentAnyText = false;
 
+      /** The answer when research ran out of time: one call, no tools, from
+       * the question as asked. Falls back to the usual line if even that
+       * fails. */
+      async function answerWithoutResearch(): Promise<void> {
+        try {
+          const quick = client.messages.stream(
+            {
+              model: MODEL,
+              max_tokens: MAX_TOKENS,
+              output_config: { effort: "low" as const },
+              system: [modelParams.system[0], { type: "text" as const, text: modelParams.system[1].text + TIME_UP_NOTE }],
+              messages: conversation.slice(0, startLength),
+            },
+            { timeout: Math.max(10_000, ANSWER_DEADLINE_MS - elapsed()), maxRetries: 0 }
+          );
+          quick.on("text", (delta) => {
+            sentAnyText = true;
+            controller.enqueue(encoder.encode(delta.replace(/[—–]/g, "-")));
+          });
+          const done = await quick.finalMessage();
+          await recordSpend(getRedis(), estimateCostUsd(done.usage));
+        } catch (e) {
+          console.error("[trip-questions] the answer without research failed too:", e);
+          await logFailure(e, 0);
+        }
+        if (!sentAnyText) {
+          controller.enqueue(encoder.encode(FALLBACK_REPLY[language]));
+          await giveQuestionBack();
+        }
+      }
+
       // Rounds, not one call: the model may answer a named-place question
       // by asking for look_up_place first, which means a reply, the
       // lookups, and then the real answer. Text already streamed in an
@@ -711,14 +757,37 @@ export async function POST(request: NextRequest) {
       // starts from here: the failed attempt may have added its own turns,
       // and sending those again (one can end on the assistant) fails too.
       const startLength = conversation.length;
+      const startedAt = Date.now();
+      const elapsed = () => Date.now() - startedAt;
+      /** Set when a stream was stopped by the clock rather than failing. */
+      let timedOut = false;
       for (let attempt = 1; attempt <= MAX_MODEL_ATTEMPTS; attempt++) {
         conversation.length = startLength;
         pauses = 0;
         roundState = { stopReason: null, toolRounds: 0, refusedFurtherLookups: false, maxRounds: MAX_TOOL_ROUNDS };
         try {
           while (true) {
-            const stream = client.messages.stream({ ...modelParams, messages: conversation });
+            const left = (sentAnyText ? ANSWER_DEADLINE_MS : RESEARCH_BUDGET_MS) - elapsed();
+            if (left <= 0) {
+              timedOut = true;
+              throw new Error("Ask a Local ran out of time");
+            }
+            const abort = new AbortController();
+            let timer = setTimeout(() => {
+              timedOut = true;
+              abort.abort();
+            }, left);
+            const stream = client.messages.stream({ ...modelParams, messages: conversation }, { signal: abort.signal });
             stream.on("text", (delta) => {
+              if (!sentAnyText) {
+                // Words are arriving: research is over. The answer gets
+                // the rest of the time, not the research budget.
+                clearTimeout(timer);
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  abort.abort();
+                }, Math.max(1, ANSWER_DEADLINE_MS - elapsed()));
+              }
               sentAnyText = true;
               // The prompt tells the model not to write em dashes and it does
               // anyway, often enough that it's the loudest "an AI wrote this"
@@ -729,7 +798,12 @@ export async function POST(request: NextRequest) {
               controller.enqueue(encoder.encode(delta.replace(/[—–]/g, "-")));
             });
 
-            const finalMessage = await stream.finalMessage();
+            let finalMessage: Anthropic.Message;
+            try {
+              finalMessage = await stream.finalMessage();
+            } finally {
+              clearTimeout(timer);
+            }
             // Billed whether or not any text actually streamed, same principle
             // as the worker's onUsage in callModel - record it right away.
             // Inside the round loop, so a tool round is billed too rather
@@ -796,6 +870,13 @@ export async function POST(request: NextRequest) {
             return;
           }
         } catch (e) {
+          if (timedOut) {
+            console.warn(`[trip-questions] stopped by the clock after ${Math.round(elapsed() / 1000)}s`);
+            if (!sentAnyText) await answerWithoutResearch();
+            else controller.enqueue(encoder.encode(TRUNCATED_SUFFIX[language]));
+            controller.close();
+            return;
+          }
           console.error(`[trip-questions] model attempt ${attempt} failed:`, e);
           await logFailure(e, attempt);
           // No point spending a second call on a credential that cannot
