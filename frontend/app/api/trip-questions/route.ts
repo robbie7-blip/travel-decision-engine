@@ -35,6 +35,7 @@ import { describePlace, lookUpPlace } from "@/lib/placeLookup";
 import { applyToolStep, nextToolStep, type ToolRoundState } from "@/lib/toolRounds";
 import { verifySessionCookieValue, SESSION_COOKIE_NAME } from "@/lib/session";
 import { historyForModel, NOT_AN_ANSWER } from "@/lib/askModelHistory";
+import { KEEPALIVE } from "@/lib/tripQA";
 import { alertOutOfCredit, isOutOfCredit } from "@/lib/creditAlert";
 import { buildWorkerFailure, WORKER_FAILURES_KEY, WORKER_FAILURES_KEPT, WORKER_FAILURE_TTL_SECONDS } from "@/lib/jobs";
 import {
@@ -230,8 +231,14 @@ const WEB_SEARCH_MAX_USES = 5;
 // without tools, from what it knows, saying what it could not check. An
 // answer that has started gets until ANSWER_DEADLINE_MS to finish, which
 // leaves the stream time to close cleanly before the platform's limit.
-const RESEARCH_BUDGET_MS = 150_000;
+const RESEARCH_BUDGET_MS = 75_000;
 const ANSWER_DEADLINE_MS = 280_000;
+
+// While the model researches, nothing else is sent, and a phone's
+// connection that carries no bytes for a minute or more can be dropped
+// (Safari then reports "Load failed"). An invisible character every few
+// seconds keeps it open; the page removes it (KEEPALIVE in lib/tripQA.ts).
+const KEEPALIVE_EVERY_MS = 5_000;
 
 const TIME_UP_NOTE = `\n\nTIME: the live research for this question took too long and was stopped. \
 Answer now from what you know, in the same style. Be clear about anything you could not check just \
@@ -701,9 +708,37 @@ export async function POST(request: NextRequest) {
   /** No answer reached the traveler: the question goes back to them. */
   const giveQuestionBack = () => (isOwnerEmail(email) ? Promise.resolve() : refundRateLimit(getRedis(), clientIp, limits));
 
+  let stopKeepalive = () => {};
   const readable = new ReadableStream<Uint8Array>({
-    async start(controller) {
+    cancel() {
+      stopKeepalive();
+    },
+    async start(rawController) {
       let sentAnyText = false;
+      let closed = false;
+      const controller = {
+        enqueue(chunk: Uint8Array) {
+          if (!closed) rawController.enqueue(chunk);
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          stopKeepalive();
+          rawController.close();
+        },
+      };
+      // One right away, so the response starts before any research, then
+      // every few seconds until the first word.
+      const ping = () => {
+        try {
+          if (!sentAnyText) controller.enqueue(encoder.encode(KEEPALIVE));
+        } catch {
+          stopKeepalive();
+        }
+      };
+      ping();
+      const keepalive = setInterval(ping, KEEPALIVE_EVERY_MS);
+      stopKeepalive = () => clearInterval(keepalive);
 
       /** The answer when research ran out of time: one call, no tools, from
        * the question as asked. Falls back to the usual line if even that

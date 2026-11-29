@@ -92,3 +92,13 @@ export const MAX_TRIP_QA_MESSAGE_LENGTH = 800;
 // cost/latency on a long-running chat without capping how long the visible
 // conversation can get.
 export const MAX_TRIP_QA_HISTORY = 20;
+
+/** Sent by /api/trip-questions while the answer is being researched, so a
+ * phone does not drop a connection that has been silent too long. Never
+ * part of an answer: the page strips it from what arrives. */
+export const KEEPALIVE = "\u200B";
+
+/** A streamed chunk without the keep-alive characters. */
+export function withoutKeepalive(chunk: string): string {
+  return chunk.split(KEEPALIVE).join("");
+}

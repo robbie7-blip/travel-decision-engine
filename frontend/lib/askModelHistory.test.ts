@@ -1,7 +1,7 @@
 // Run: npm run test:ask-model-history
 
 import { historyForModel, NOT_AN_ANSWER } from "./askModelHistory";
-import type { TripQAMessage } from "./tripQA";
+import { KEEPALIVE, withoutKeepalive, type TripQAMessage } from "./tripQA";
 import { check, finish, heading } from "./testutil";
 
 function chat(questions: number): TripQAMessage[] {
@@ -32,4 +32,7 @@ const h = historyForModel(failed);
 check("only the questions remain", h.length === 2 && h.every((m) => m.role === "user"));
 check("Bulgarian too", historyForModel([{ role: "user", content: "a" }, { role: "assistant", content: NOT_AN_ANSWER[1] }, { role: "user", content: "b" }]).length === 2);
 check("a real answer stays", historyForModel([{ role: "user", content: "a" }, { role: "assistant", content: "Go to Balos." }, { role: "user", content: "b" }]).length === 3);
+heading("Keep-alive characters never reach the answer");
+check("pings alone are nothing", withoutKeepalive(KEEPALIVE + KEEPALIVE) === "");
+check("pings around text are removed", withoutKeepalive(`${KEEPALIVE}Go to ${KEEPALIVE}Balos.`) === "Go to Balos.");
 finish();

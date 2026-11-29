@@ -13,6 +13,7 @@ import {
   type SavedAskChat,
 } from "@/lib/askHistory";
 import {
+  withoutKeepalive,
   MAX_TRIP_QA_IMAGE_BYTES,
   MAX_TRIP_QA_MESSAGE_LENGTH,
   TRIP_QA_IMAGE_MAX_EDGE_PX,
@@ -326,7 +327,8 @@ export function TripQA({ context, language, t, saveHistory = false, tripId }: Tr
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
+        const chunk = withoutKeepalive(decoder.decode(value, { stream: true }));
+        if (!chunk) continue;
         answer += chunk;
         appendToAssistant(chunk);
       }
