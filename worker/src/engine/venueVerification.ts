@@ -771,6 +771,19 @@ export interface CheckVenuesOptions {
   mustSee?: string[];
 }
 
+/** The latest Places refusal since it was last read: what Google said and
+ * how many lookups it hit. Module-level, not per job: it is an outage
+ * signal for /admin/health (see takePlacesTrouble in processJob), and two
+ * jobs reporting the same outage is the same fact. */
+let placesTrouble: { reason: string; unavailable: number; total: number } | null = null;
+
+/** Returns the Places trouble seen since the last call, and clears it. */
+export function takePlacesTrouble(): { reason: string; unavailable: number; total: number } | null {
+  const t = placesTrouble;
+  placesTrouble = null;
+  return t;
+}
+
 export async function checkVenues(
   itinerary: Itinerary,
   options: CheckVenuesOptions = {}
@@ -794,6 +807,7 @@ export async function checkVenues(
   const toRemove = new Set<ItineraryItem>();
   const geoCache = options.geoCache ?? new Map<string, Promise<GeoPoint | null>>();
   let unavailable = 0;
+  let lastReason = "";
   let threw = 0;
 
   // Bounded fan-out rather than Promise.all over every venue - see
@@ -846,6 +860,7 @@ export async function checkVenues(
       // Verifier down: leave the item untouched rather than deleting it.
       if (lookup.status === "unavailable") {
         unavailable++;
+        lastReason = lookup.reason;
         return;
       }
 
@@ -930,6 +945,11 @@ export async function checkVenues(
   }
 
   if (unavailable > 0) {
+    placesTrouble = {
+      reason: lastReason,
+      unavailable: unavailable + (placesTrouble?.unavailable ?? 0),
+      total: targets.length + (placesTrouble?.total ?? 0),
+    };
     // Loud on purpose. Silently shipping unverified venues is the right
     // call in the moment and the wrong thing to never find out about.
     console.warn(

@@ -52,7 +52,8 @@ import {
   normalizeLodgingPrices,
   summarizeQuality,
 } from "./engine/quality";
-import { checkVenues, fillUnnamedMeals, prewarmGeocodes, stripToUnverified } from "./engine/venueVerification";
+import { checkVenues, fillUnnamedMeals, prewarmGeocodes, stripToUnverified, takePlacesTrouble } from "./engine/venueVerification";
+
 import { addMealPlaceholders, removeUnfilledPlaceholders } from "./engine/mealGaps";
 import { applyRentalCar, carClassFor, readRentalReply, RENTAL_SYSTEM, rentalUserMessage, type RentalQuote } from "./engine/rentalCar";
 import {
@@ -3822,6 +3823,26 @@ async function processJobInScope(redis: Redis, client: Anthropic, id: string): P
 
     job.quality = quality;
     console.log(`[worker] quality ${id}: ${summarizeQuality(quality)}`);
+    // Google Places refusing lookups ships a trip whose venues are all
+    // unverified ("10% verified") with nothing but a log line to say why.
+    // Put it on /admin/health, where the owner looks.
+    const placesTrouble = takePlacesTrouble();
+    if (placesTrouble) {
+      background(
+        recordWorkerFailure(
+          redis,
+          buildWorkerFailure(
+            id,
+            new PlacesUnavailableError(
+              `Google Places did not answer ${placesTrouble.unavailable} of ${placesTrouble.total} venue checks ` +
+                `(last: ${placesTrouble.reason}). Those venues shipped unverified. HTTP 403 usually means the key ` +
+                `or Google Cloud billing; 429 means the quota.`
+            ),
+            { reached: ["venue verification"], days: spanDays }
+          )
+        )
+      );
+    }
     background(recordQualitySample(redis, quality));
 
     job.status = "done";
@@ -4110,6 +4131,9 @@ const SHUTDOWN_GRACE_MS = readPositiveInt("WORKER_SHUTDOWN_GRACE_MS", 40_000);
 
 /** Work a finished job starts without the traveller waiting on it. Kept
  * so a shutdown can wait for it rather than cut it off mid-request. */
+/** Google Places refused venue checks; named so /admin/health says so. */
+class PlacesUnavailableError extends Error {}
+
 const backgroundWork = new Set<Promise<unknown>>();
 function background(work: Promise<unknown>): void {
   const tracked = work.catch((e) => console.error("[worker] background task failed:", e));
